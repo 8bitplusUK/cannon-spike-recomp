@@ -1,0 +1,1026 @@
+diff --git a/audio/include/dream/audio/sink.h b/audio/include/dream/audio/sink.h
+index aad4553..8de1825 100644
+--- a/audio/include/dream/audio/sink.h
++++ b/audio/include/dream/audio/sink.h
+@@ -47,14 +47,18 @@ public:
+     // at 44.1 kHz: enough to ride out a slow frame, short enough that sound stays in step with the
+     // picture.
+     unsigned high_water = 8192;
++    // Local patch: samples queued before the device starts, and again after it runs dry. About
++    // 46 ms at 44.1 kHz: room for a slow frame without adding noticeable delay.
++    unsigned prime = 2048;
+ 
+-    std::uint64_t pushed = 0, dropped = 0, blocks = 0;
++    std::uint64_t pushed = 0, dropped = 0, blocks = 0, starved = 0;
+     const std::string& error() const noexcept { return error_; }
+ 
+ private:
+     static constexpr std::size_t kBlockFrames = 512;  // stereo frames per send
+ 
+     SDL_AudioStream* stream_ = nullptr;
++    bool paused_ = false;
+     std::vector<std::int16_t> block_;
+     unsigned rate_ = 44100;
+     std::string error_;
+diff --git a/audio/src/sdl_sink.cpp b/audio/src/sdl_sink.cpp
+index 84d0920..51e280a 100644
+--- a/audio/src/sdl_sink.cpp
++++ b/audio/src/sdl_sink.cpp
+@@ -3,6 +3,9 @@
+ 
+ #include <SDL3/SDL.h>
+ 
++#include <cstdio>
++#include <cstdlib>
++
+ namespace dream::audio {
+ 
+ Sink::~Sink() {
+@@ -28,12 +31,9 @@ bool Sink::open(unsigned rate) {
+         return false;
+     }
+     // A device opened this way starts paused, so that an application can queue something before
+-    // the first sample is due.
+-    if (!SDL_ResumeAudioStreamDevice(stream_)) {
+-        error_ = std::string("SDL_ResumeAudioStreamDevice: ") + SDL_GetError();
+-        close();
+-        return false;
+-    }
++    // the first sample is due. Local patch: it stays paused until `prime` samples are queued (see
++    // push()), rather than starting with nothing in hand.
++    paused_ = true;
+     block_.reserve(kBlockFrames * 2);
+     return true;
+ }
+@@ -66,12 +66,33 @@ void Sink::push(std::int16_t left, std::int16_t right) {
+     // The guest is ahead of the device: throw this block away rather than let the delay between
+     // what is on screen and what is heard grow without limit. Dropping is audible once, whereas a
+     // queue that only grows is audible for the rest of the run.
+-    if (queued_samples() > high_water) {
++    // DREAM_AUDIO_LOG=path (dev-only): one line per block, "pushed queued", to see whether the
++    // device runs dry (guest behind) or overflows (guest ahead).
++    static FILE* log = [] {
++        const char* path = std::getenv("DREAM_AUDIO_LOG");
++        return path ? std::fopen(path, "w") : nullptr;
++    }();
++    const unsigned queued = queued_samples();
++    if (log)
++        std::fprintf(log, "%llu %u\n", static_cast<unsigned long long>(pushed), queued);
++    // Local patch: the device ran dry, so the guest fell behind. Pause it and refill to `prime`
++    // before playing again: one short gap instead of a stream of tiny ones (crackle), and a
++    // cushion that absorbs the next slow frame.
++    if (queued == 0 && !paused_ && blocks > 0) {
++        ++starved;
++        SDL_PauseAudioStreamDevice(stream_);
++        paused_ = true;
++    }
++    if (queued > high_water) {
+         dropped += kBlockFrames;
+         block_.clear();
+         return;
+     }
+     flush();
++    if (paused_ && queued_samples() >= prime) {
++        SDL_ResumeAudioStreamDevice(stream_);
++        paused_ = false;
++    }
+ }
+ 
+ void Sink::flush() {
+diff --git a/render/include/dream/render/vk/texture_cache.h b/render/include/dream/render/vk/texture_cache.h
+index 7dd89a2..5e7443d 100644
+--- a/render/include/dream/render/vk/texture_cache.h
++++ b/render/include/dream/render/vk/texture_cache.h
+@@ -47,6 +47,15 @@ public:
+     // never samples the buffer it just wrote. Returns the number dropped.
+     std::size_t invalidate_range(std::uint32_t begin, std::uint32_t end);
+ 
++    // Local patch (2026-12-09): called once per frame before any get(). The cache used to grow
++    // until the descriptor pool (kMaxTextures sets) ran out, after which every new texture
++    // failed and was drawn white for the rest of the run (Cannon Spike, after a full mission
++    // run with one character and part of another). When it passes three quarters of the pool,
++    // the least recently used entries are dropped until it is half full. Nothing recorded for
++    // the frame about to be drawn refers to them yet, so this is the safe moment.
++    void begin_frame();
++    std::uint32_t evicted = 0;
++
+     // The descriptor set for a polygon's texture, or VK_NULL_HANDLE when it cannot be decoded.
+     // `cmd` is a command buffer outside a render pass, used for the upload.
+     //
+@@ -86,6 +95,7 @@ private:
+         VkDescriptorSet set = VK_NULL_HANDLE;
+         HostBuffer staging;
+         TextureInfo info;
++        std::uint64_t last_used = 0;  // frame_ when get() last returned it
+     };
+ 
+     void free_entry(Entry& e);
+@@ -96,6 +106,7 @@ private:
+     VkDescriptorSetLayout layout_ = VK_NULL_HANDLE;
+     VkDescriptorPool pool_ = VK_NULL_HANDLE;
+     std::unordered_map<std::uint64_t, Entry> entries_;
++    std::uint64_t frame_ = 0;
+     std::unordered_map<std::uint32_t, VkSampler> samplers_;
+     Entry fallback_{};
+     const std::uint8_t* vram_ = nullptr;
+diff --git a/render/src/vk/renderer.cpp b/render/src/vk/renderer.cpp
+index 43d4e83..23c0f7d 100644
+--- a/render/src/vk/renderer.cpp
++++ b/render/src/vk/renderer.cpp
+@@ -15,6 +15,60 @@ namespace dream::render::vk {
+ 
+ namespace {
+ 
++// Local patch (2026-12-09): the sort key for a strip is the nearest depth (largest 1/w) it has
++// *on screen*, not at any vertex. A strip that runs past the camera has vertices projected
++// thousands of pixels off screen with a huge 1/w; keyed on those, a corridor wall sorted in front
++// of Cannon Spike's title logo (a sprite much nearer where the two actually overlap) and was
++// blended over the top of it. 1/w is affine in screen space, so clipping each triangle to the
++// guest's 640x480 and taking the largest z at the clipped corners gives the nearest visible
++// point exactly. A strip wholly on screen gets the same key as before; one wholly off it keeps
++// the old nearest-vertex key.
++struct ClipVert {
++    float x, y, z;
++};
++
++template <typename Inside, typename Cross>
++std::size_t clip_edge(const ClipVert* in, std::size_t n, ClipVert* out, Inside inside, Cross t_of) {
++    std::size_t m = 0;
++    for (std::size_t i = 0; i < n; ++i) {
++        const ClipVert& a = in[i];
++        const ClipVert& b = in[(i + 1) % n];
++        const bool ia = inside(a), ib = inside(b);
++        if (ia)
++            out[m++] = a;
++        if (ia != ib) {
++            const float t = t_of(a, b);
++            out[m++] = {a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, a.z + (b.z - a.z) * t};
++        }
++    }
++    return m;
++}
++
++float visible_nearest(const Frame& frame, const Polygon& p) {
++    constexpr float kW = 640.0f, kH = 480.0f;
++    float nearest_any = 0.0f, nearest_visible = -1.0f;
++    for (std::uint32_t i = 0; i < p.count; ++i)
++        nearest_any = std::max(nearest_any, frame.vertices[p.first + i].z);
++    for (std::uint32_t i = 0; i + 2 < p.count; ++i) {
++        ClipVert a[8], b[8];
++        for (unsigned k = 0; k < 3; ++k) {
++            const Vertex& v = frame.vertices[p.first + i + k];
++            a[k] = {v.x, v.y, v.z};
++        }
++        std::size_t n = 3;
++        n = clip_edge(a, n, b, [](const ClipVert& v) { return v.x >= 0.0f; },
++                      [](const ClipVert& u, const ClipVert& v) { return (0.0f - u.x) / (v.x - u.x); });
++        n = clip_edge(b, n, a, [](const ClipVert& v) { return v.x <= kW; },
++                      [](const ClipVert& u, const ClipVert& v) { return (kW - u.x) / (v.x - u.x); });
++        n = clip_edge(a, n, b, [](const ClipVert& v) { return v.y >= 0.0f; },
++                      [](const ClipVert& u, const ClipVert& v) { return (0.0f - u.y) / (v.y - u.y); });
++        n = clip_edge(b, n, a, [](const ClipVert& v) { return v.y <= kH; },
++                      [](const ClipVert& u, const ClipVert& v) { return (kH - u.y) / (v.y - u.y); });
++        for (std::size_t k = 0; k < n; ++k) nearest_visible = std::max(nearest_visible, a[k].z);
++    }
++    return nearest_visible >= 0.0f ? nearest_visible : nearest_any;
++}
++
+ // Vertex layout handed to the shaders: position (x, y, 1/w), texture coordinates, base colour and
+ // offset colour as floats. Nine floats; unpacking the colours here keeps the shader simple and the
+ // cost is a frame's worth of arithmetic on the CPU, which is nothing beside the draw calls.
+@@ -398,6 +452,7 @@ void Renderer::set_memory(const std::uint8_t* vram, std::size_t vram_size,
+ // recorded inside one. The descriptor sets are remembered for the draw that follows.
+ void Renderer::prepare(VkCommandBuffer upload, const Frame& frame) {
+     frame_sets_.clear();
++    textures_.begin_frame();
+     fallback_set_ = textures_.fallback(upload);
+     // Two passes, because whether a texture is addressed with repeat or clamp is a property of
+     // every polygon that samples it, not of the first one seen. One strip that genuinely wraps is
+@@ -486,12 +541,8 @@ void Renderer::draw(VkCommandBuffer cmd, const Frame& frame, const FrameGeometry
+     };
+     std::vector<Item> items;
+     const auto add_list = [&](ListType list, bool blended, bool alpha_test) {
+-        for (const Polygon& p : frame.lists[static_cast<unsigned>(list)]) {
+-            float nearest = 0.0f;
+-            for (std::uint32_t i = 0; i < p.count; ++i)
+-                nearest = std::max(nearest, frame.vertices[p.first + i].z);
+-            items.push_back({&p, nearest, blended, alpha_test});
+-        }
++        for (const Polygon& p : frame.lists[static_cast<unsigned>(list)])
++            items.push_back({&p, visible_nearest(frame, p), blended, alpha_test});
+     };
+     add_list(ListType::Opaque, false, false);
+     add_list(ListType::PunchThrough, false, true);
+diff --git a/render/src/vk/texture_cache.cpp b/render/src/vk/texture_cache.cpp
+index f2eac2e..4b558bd 100644
+--- a/render/src/vk/texture_cache.cpp
++++ b/render/src/vk/texture_cache.cpp
+@@ -1,7 +1,10 @@
+ // See texture_cache.h.
+ #include "dream/render/vk/texture_cache.h"
+ 
++#include <algorithm>
+ #include <cstring>
++#include <utility>
++#include <vector>
+ 
+ #include "dream/render/tsp.h"
+ 
+@@ -114,6 +117,24 @@ std::size_t TextureCache::invalidate_range(std::uint32_t begin, std::uint32_t en
+     return doomed.size();
+ }
+ 
++void TextureCache::begin_frame() {
++    ++frame_;
++    if (!ctx_ || !ctx_->device() || entries_.size() <= kMaxTextures * 3 / 4)
++        return;
++    std::vector<std::pair<std::uint64_t, std::uint64_t>> by_age;  // last_used, key
++    by_age.reserve(entries_.size());
++    for (const auto& [key, e] : entries_) by_age.emplace_back(e.last_used, key);
++    std::sort(by_age.begin(), by_age.end());
++    const std::size_t drop = entries_.size() - kMaxTextures / 2;
++    vkDeviceWaitIdle(ctx_->device());
++    for (std::size_t i = 0; i < drop; ++i) {
++        auto it = entries_.find(by_age[i].second);
++        free_entry(it->second);
++        entries_.erase(it);
++    }
++    evicted += static_cast<std::uint32_t>(drop);
++}
++
+ VkSampler TextureCache::sampler_for(std::uint32_t tsp, bool tiled) {
+     const std::uint32_t key = tsp_sampler_key(tsp) | (tiled ? 0x40u : 0u);
+     if (auto it = samplers_.find(key); it != samplers_.end())
+@@ -219,10 +240,12 @@ VkDescriptorSet TextureCache::get(VkCommandBuffer cmd, std::uint32_t tcw, std::u
+         (static_cast<std::uint64_t>(tcw) << 32) | (tsp & 0x3Fu) | (tiled ? 0x40u : 0u);
+     if (auto it = entries_.find(key); it != entries_.end()) {
+         ++hits;
++        it->second.last_used = frame_;
+         return it->second.set;
+     }
+ 
+     Entry e;
++    e.last_used = frame_;
+     if (!describe_texture(tcw, tsp, 0, e.info)) {
+         ++failed;
+         entries_.emplace(key, std::move(e));  // remember the failure so it is not retried per frame
+@@ -249,7 +272,9 @@ VkDescriptorSet TextureCache::get(VkCommandBuffer cmd, std::uint32_t tcw, std::u
+     if (vkAllocateDescriptorSets(ctx_->device(), &dsai, &e.set) != VK_SUCCESS) {
+         ++failed;
+         error_ = "the descriptor pool is exhausted";
+-        entries_.emplace(key, std::move(e));
++        // Not remembered as a failure: it is a shortage, not a bad texture, and begin_frame()
++        // makes room before the next frame.
++        free_entry(e);
+         return VK_NULL_HANDLE;
+     }
+     VkDescriptorImageInfo image{};
+diff --git a/runtime/CMakeLists.txt b/runtime/CMakeLists.txt
+index 5980e74..212f5e9 100644
+--- a/runtime/CMakeLists.txt
++++ b/runtime/CMakeLists.txt
+@@ -23,6 +23,7 @@ add_library(dream_runtime STATIC
+   src/aica/arm7.cpp
+   src/aica/aica.cpp
+   src/aica/mixer.cpp
++  src/host_perf.cpp
+ )
+ target_include_directories(dream_runtime PUBLIC include)
+ # libchdr (BSD-3, third_party) for CHD disc images; the static target avoids a runtime DLL search.
+diff --git a/runtime/boot/boot_main.cpp b/runtime/boot/boot_main.cpp
+index 9dff7cd..49ad7ca 100644
+--- a/runtime/boot/boot_main.cpp
++++ b/runtime/boot/boot_main.cpp
+@@ -23,6 +23,7 @@
+ #include <vector>
+ 
+ #include "dream/runtime/aica/aica.h"
++#include "dream/runtime/host_perf.h"
+ #include "dream/runtime/aica/rtc.h"
+ #include "dream/runtime/gdrom/disc.h"
+ #include "dream/runtime/hle/bios.h"
+@@ -58,6 +59,9 @@
+ #endif
+ 
+ namespace {
++// Host time spent drawing the guest's display lists and presenting to the window (dev
++// instrumentation, printed with the window summary).
++std::chrono::steady_clock::duration host_render_time{}, host_present_time{};
+ 
+ struct StopRun {
+     const char* why;
+@@ -284,8 +288,14 @@ struct Live {
+         // The guest is displaying the buffer the renderer drew into, so show what was drawn rather
+         // than a copy of it squeezed back through the guest's pixel format. This is also what makes
+         // --scale visible: the window gets the full rendered resolution.
+-        from_renderer = described && fb.enabled && rendered_into(fb.address);
+-        if (from_renderer) {
++        // from_renderer describes the frame in `shown`, so it changes only when `shown` does. On a
++        // vertical blank with nothing new to show (display disabled, or a framebuffer that cannot
++        // be decoded) the previous frame is presented again, and it has to come from the same
++        // buffer it came from before: the renderer's image and the decoded `pixels` can differ in
++        // size (Cannon Spike: a 640x478 decoded frame, then a 640x480 render, then a blank), and
++        // mixing one's size with the other's buffer reads past the end of `pixels`.
++        if (described && fb.enabled && rendered_into(fb.address)) {
++            from_renderer = true;
+             shown = fb;
+             shown.width = offscreen.width();
+             shown.height = offscreen.height();
+@@ -293,6 +303,7 @@ struct Live {
+         } else if (described && fb.enabled &&
+                    dream::render::decode_framebuffer(fb, memory_.vram(),
+                                                      dream::mem::DcMemory::kVramSize, pixels)) {
++            from_renderer = false;
+             shown = fb;
+             have_frame = true;
+             ++decoded_frames;
+@@ -357,6 +368,10 @@ struct Live {
+             capture();
+         if (screenshot_at && presented == screenshot_at)
+             screenshot();
++        // Local patch (2026-12-09): --screenshot-every N, for finding when something on screen
++        // goes wrong in a long recorded session without one replay per guess.
++        else if (screenshot_every && presented % screenshot_every == 0)
++            screenshot();
+         if (capture_at && presented == capture_at)
+             capture();
+         return true;
+@@ -694,7 +709,7 @@ struct Live {
+     // --screenshot-at N / --capture-at N: the same thing F12 and F11 do, at the Nth presented
+     // frame, for a run with nobody at the keyboard. These were environment variables, which is
+     // fine for a one-off and wrong for something the documentation tells people to use.
+-    std::uint64_t screenshot_at = 0, capture_at = 0;
++    std::uint64_t screenshot_at = 0, capture_at = 0, screenshot_every = 0;
+     std::chrono::steady_clock::time_point fps_mark{};
+     std::uint64_t fps_frames_at_mark = 0;
+     double fps_guest_at_mark = 0;
+@@ -1160,6 +1175,7 @@ void usage(const char* argv0, std::FILE* out) {
+         "  --dump-aram FILE       the 2 MB of sound RAM at the stop\n"
+         "  --dump FILE            a memory range at the stop\n"
+         "  --screenshot-at N      write a screenshot at the Nth presented frame (F12 by hand)\n"
++        "  --screenshot-every N   write a screenshot every N presented frames\n"
+         "  --capture-at N         write a full frame capture at the Nth (F11 by hand)\n"
+         "  --wav FILE             record the audio as 16-bit stereo 44.1 kHz\n"
+         "  --sample N             sample the CPU every N cycles (--sample-file FILE)\n"
+@@ -1180,7 +1196,58 @@ void usage(const char* argv0, std::FILE* out) {
+         argv0);
+ }
+ 
++static int run_main(int argc, char** argv);
++
++// Local patch (2026-12-10): double-click start. Started with no arguments and with exactly one
++// game config (*.toml) beside the executable, the launcher plays that game in a window. The memory
++// card, the end-of-run report and a log go into a "saves" folder beside the executable. When
++// Explorer started it, the console is detached so only the game window shows, and an error ends in
++// a message box that points at the log. With any argument it behaves exactly as before.
+ int main(int argc, char** argv) {
++    namespace fs = std::filesystem;
++    const fs::path exe = dream::executable_path();
++    if (argc != 1 || exe.empty())
++        return run_main(argc, argv);
++    std::error_code ec;
++    std::vector<fs::path> configs;
++    for (const auto& e : fs::directory_iterator(exe.parent_path(), ec))
++        if (e.path().extension() == ".toml")
++            configs.push_back(e.path());
++    if (configs.size() != 1)
++        return run_main(argc, argv);  // prints the usage, as before
++
++    const fs::path saves = exe.parent_path() / "saves";
++    fs::create_directories(saves, ec);
++    const fs::path log = saves / "last-session.log";
++    const bool detached = dream::detach_own_console();
++    if (detached) {
++        // Both streams append to one log, unbuffered so a crash loses nothing; append mode keeps
++        // their lines from overwriting each other.
++        fs::remove(log, ec);
++        std::freopen(log.string().c_str(), "a", stdout);
++        std::freopen(log.string().c_str(), "a", stderr);
++        std::setvbuf(stdout, nullptr, _IONBF, 0);  // the MSVC runtime treats _IOLBF as full buffering
++        std::setvbuf(stderr, nullptr, _IONBF, 0);
++    }
++    std::vector<std::string> args = {
++        argv[0],  "--config", configs[0].string(),           "--window",
++        "--vmu",  (saves / "vmu.bin").string(), "--report", (saves / "last-session.txt").string()};
++    std::vector<char*> av;
++    for (auto& a : args) av.push_back(a.data());
++    av.push_back(nullptr);
++    const int rc = run_main(static_cast<int>(args.size()), av.data());
++    if (rc != 0 && detached) {
++        std::fflush(stdout);
++        dream::show_error(exe.stem().string(),
++                          "The game stopped with an error. The details are in\n" + log.string());
++    }
++    return rc;
++}
++
++static int run_main(int argc, char** argv) {
++    // Local patch: keep the run off a hybrid CPU's efficiency cores (see host_perf.cpp).
++    if (const unsigned fast = dream::request_host_performance())
++        std::printf("host: running on the %u fastest logical processors\n", fast);
+     std::string config, report, sample_file, dump;
+     bool stop_on_ta = false;
+     // No limit unless one is asked for. A run that stops on its own after a number of frames
+@@ -1243,7 +1310,7 @@ int main(int argc, char** argv) {
+     bool start_with_fps = false;
+     // --suggest-config FILE: the TOML this run earned, ready to paste into the game's config.
+     std::string suggest_config;
+-    std::uint64_t screenshot_at = 0, capture_at = 0;
++    std::uint64_t screenshot_at = 0, capture_at = 0, screenshot_every = 0;
+     unsigned scale = 1;
+     // --rtc-seed N: a fixed console clock, so two runs of the same build do the same thing and can
+     // be compared. Any non-zero value will do; the number itself only changes the date a title
+@@ -1349,6 +1416,8 @@ int main(int argc, char** argv) {
+             suggest_config = argv[++i];
+         else if (!std::strcmp(argv[i], "--screenshot-at") && i + 1 < argc)
+             screenshot_at = std::strtoull(argv[++i], nullptr, 0);
++        else if (!std::strcmp(argv[i], "--screenshot-every") && i + 1 < argc)
++            screenshot_every = std::strtoull(argv[++i], nullptr, 0);
+         else if (!std::strcmp(argv[i], "--capture-at") && i + 1 < argc)
+             capture_at = std::strtoull(argv[++i], nullptr, 0);
+         else if (!std::strcmp(argv[i], "--rtc-seed") && i + 1 < argc)
+@@ -1738,6 +1807,7 @@ int main(int argc, char** argv) {
+         live->shot_presented = shot_presented;
+         live->window.set_present_mode(present_mode);
+         live->screenshot_at = screenshot_at;
++        live->screenshot_every = screenshot_every;
+         live->capture_at = capture_at;
+         // The window names the title being run. The config is the only place that name is written
+         // down for a human, and a config without one still gets a window with a name on it.
+@@ -1756,7 +1826,9 @@ int main(int argc, char** argv) {
+         pvr.on_render = [&live, previous_render](const std::vector<std::uint32_t>& stream) {
+             if (previous_render)
+                 previous_render(stream);
++            const auto t0 = std::chrono::steady_clock::now();
+             live->render(stream);
++            host_render_time += std::chrono::steady_clock::now() - t0;
+         };
+         // Real time, so the title runs at the speed it was written for. The guest clock is the
+         // reference: sleep only while ahead of it, never speed anything up to catch up, because a
+@@ -1769,8 +1841,10 @@ int main(int argc, char** argv) {
+         sys.spg.on_vblank_out = [&, previous_vblank, started] {
+             if (previous_vblank)
+                 previous_vblank();
++            const auto t0 = std::chrono::steady_clock::now();
+             if (!live->present(sys.spg.frames(), sys.ctx.cycles))
+                 throw StopRun{"the window was closed"};
++            host_present_time += std::chrono::steady_clock::now() - t0;
+             // The binding screen stops the guest rather than drawing over a running one: nobody
+             // rebinds a control mid-corner, and a control being captured cannot also be played.
+             // The window keeps presenting, so the screen still draws and still answers the player.
+@@ -1797,8 +1871,16 @@ int main(int argc, char** argv) {
+                 started + paused_for +
+                 std::chrono::duration_cast<std::chrono::steady_clock::duration>(guest);
+             const auto now = std::chrono::steady_clock::now();
+-            if (target > now && target - now < std::chrono::seconds(1))
+-                std::this_thread::sleep_for(target - now);
++            // Local patch (2026-12-08): re-anchor rather than give up. Upstream skipped the sleep
++            // whenever the guest was a second or more ahead, so one jump of the guest clock
++            // (loading) turned pacing off for the rest of the run: 1.4x real time on a fast
++            // host, sound overflowing. Falling behind by more than a frame or so re-anchors too,
++            // so the guest does not sprint to catch up and overfill the sound queue.
++            const auto ahead = target - now;
++            if (ahead > std::chrono::seconds(1) || ahead < -std::chrono::milliseconds(100))
++                paused_for -= std::chrono::duration_cast<std::chrono::steady_clock::duration>(ahead);
++            else if (ahead > ahead.zero())
++                std::this_thread::sleep_for(ahead);
+         };
+     }
+ #endif
+@@ -2045,6 +2127,9 @@ int main(int argc, char** argv) {
+     (void)replay_self_check;
+     (void)replay_only;
+ #endif
++    // Local patch (memory.h): inline RAM writes, unless something has to see every write.
++    sys.memory.fast_writes = !sys.memory.hash_writes && sys.memory.watch_lo >= sys.memory.watch_hi &&
++                             !replay_all && !replay_self_check && replay_only.empty();
+     dream::sh4::GuestFn entry = dream::sh4::find_function(cfg.entry);
+     if (!entry) {
+         std::fprintf(stderr, "no translated function at entry 0x%08x\n", cfg.entry);
+@@ -2124,10 +2209,12 @@ int main(int argc, char** argv) {
+ #ifdef DREAM_WITH_AUDIO
+     if (sink.is_open()) {
+         sink.flush();
+-        std::printf("audio: %llu samples played in %llu blocks, %llu dropped, %u still queued\n",
++        std::printf("audio: %llu samples played in %llu blocks, %llu dropped, %llu times the "
++                    "device ran dry, %u still queued\n",
+                     static_cast<unsigned long long>(sink.pushed),
+                     static_cast<unsigned long long>(sink.blocks),
+-                    static_cast<unsigned long long>(sink.dropped), sink.queued_samples());
++                    static_cast<unsigned long long>(sink.dropped),
++                    static_cast<unsigned long long>(sink.starved), sink.queued_samples());
+     }
+ #endif
+     if (hash_file) {
+@@ -2152,10 +2239,13 @@ int main(int argc, char** argv) {
+     }
+ #ifdef DREAM_WITH_RENDERER
+     if (live) {
++        std::printf("window: host time %.2f s rendering, %.2f s presenting\n",
++                    std::chrono::duration<double>(host_render_time).count(),
++                    std::chrono::duration<double>(host_present_time).count());
+         std::printf(
+             "window: %llu frames drawn (%llu with a background plane), %llu presented (%llu "
+             "decoded from video memory), %llu written back, %llu rendered to texture; textures %u "
+-            "decoded, %u failed, %u overwritten by a render, %llu palette changes\n",
++            "decoded, %u failed, %u evicted, %u overwritten by a render, %llu palette changes\n",
+             static_cast<unsigned long long>(live->rendered),
+             static_cast<unsigned long long>(live->backgrounds),
+             static_cast<unsigned long long>(live->presented),
+@@ -2163,6 +2253,7 @@ int main(int argc, char** argv) {
+             static_cast<unsigned long long>(live->written_back),
+             static_cast<unsigned long long>(live->texture_renders),
+             live->renderer.textures().decoded, live->renderer.textures().failed,
++            live->renderer.textures().evicted,
+             live->renderer.textures().overwritten,
+             static_cast<unsigned long long>(live->palette_changes));
+         if (live->have_frame)
+diff --git a/runtime/include/dream/runtime/mem/dc_memory.h b/runtime/include/dream/runtime/mem/dc_memory.h
+index 83f1e69..5343378 100644
+--- a/runtime/include/dream/runtime/mem/dc_memory.h
++++ b/runtime/include/dream/runtime/mem/dc_memory.h
+@@ -226,14 +226,14 @@ public:
+     std::uint64_t sq_tlb_misses = 0;   // bursts it did not map; QACR used instead
+ 
+     // Memory interface
+-    std::uint8_t read8(std::uint32_t a) override;
+-    std::uint16_t read16(std::uint32_t a) override;
+-    std::uint32_t read32(std::uint32_t a) override;
+-    std::uint64_t read64(std::uint32_t a) override;
+-    void write8(std::uint32_t a, std::uint8_t v) override;
+-    void write16(std::uint32_t a, std::uint16_t v) override;
+-    void write32(std::uint32_t a, std::uint32_t v) override;
+-    void write64(std::uint32_t a, std::uint64_t v) override;
++    std::uint8_t do_read8(std::uint32_t a) override;
++    std::uint16_t do_read16(std::uint32_t a) override;
++    std::uint32_t do_read32(std::uint32_t a) override;
++    std::uint64_t do_read64(std::uint32_t a) override;
++    void do_write8(std::uint32_t a, std::uint8_t v) override;
++    void do_write16(std::uint32_t a, std::uint16_t v) override;
++    void do_write32(std::uint32_t a, std::uint32_t v) override;
++    void do_write64(std::uint32_t a, std::uint64_t v) override;
+     void sq_write32(std::uint32_t a, std::uint32_t v) override;
+     void sq_flush(std::uint32_t a) override;
+ 
+diff --git a/runtime/include/dream/runtime/memory.h b/runtime/include/dream/runtime/memory.h
+index 6680b09..cb38e5d 100644
+--- a/runtime/include/dream/runtime/memory.h
++++ b/runtime/include/dream/runtime/memory.h
+@@ -16,17 +16,77 @@ namespace dream {
+ class Memory {
+ public:
+     virtual ~Memory() = default;
+-    virtual std::uint8_t read8(std::uint32_t addr) = 0;
+-    virtual std::uint16_t read16(std::uint32_t addr) = 0;
+-    virtual std::uint32_t read32(std::uint32_t addr) = 0;
+-    virtual std::uint64_t read64(std::uint32_t addr) = 0;
+-    virtual void write8(std::uint32_t addr, std::uint8_t v) = 0;
+-    virtual void write16(std::uint32_t addr, std::uint16_t v) = 0;
+-    virtual void write32(std::uint32_t addr, std::uint32_t v) = 0;
+-    virtual void write64(std::uint32_t addr, std::uint64_t v) = 0;
++
++    // Local patch (2026-12-08): emitted code calls these on every guest load and store, and
++    // about half of a gameplay frame went to the virtual call and the address decode behind it.
++    // Main RAM (area 3, every P0-P3 alias) is now read inline when `fast_ram` is set, and
++    // written inline when `fast_writes` is also set. An implementation that needs to see writes
++    // (hashing, watchpoints, journaling) leaves `fast_writes` off. Everything else falls through
++    // to the do_* virtuals, which keep the full behaviour.
++    std::uint8_t read8(std::uint32_t a) {
++        if (std::uint8_t* p = fast_ptr(a, 1))
++            return *p;
++        return do_read8(a);
++    }
++    std::uint16_t read16(std::uint32_t a) { return fast_load<std::uint16_t>(a, &Memory::do_read16); }
++    std::uint32_t read32(std::uint32_t a) { return fast_load<std::uint32_t>(a, &Memory::do_read32); }
++    std::uint64_t read64(std::uint32_t a) { return fast_load<std::uint64_t>(a, &Memory::do_read64); }
++    void write8(std::uint32_t a, std::uint8_t v) {
++        if (std::uint8_t* p = fast_writes ? fast_ptr(a, 1) : nullptr)
++            *p = v;
++        else
++            do_write8(a, v);
++    }
++    void write16(std::uint32_t a, std::uint16_t v) { fast_store(a, v, &Memory::do_write16); }
++    void write32(std::uint32_t a, std::uint32_t v) { fast_store(a, v, &Memory::do_write32); }
++    void write64(std::uint32_t a, std::uint64_t v) { fast_store(a, v, &Memory::do_write64); }
+     // Store queue: writes to 0xE0000000..0xE3FFFFFF buffer in the SQ; PREF flushes 32 bytes.
+     virtual void sq_write32(std::uint32_t addr, std::uint32_t v) = 0;
+     virtual void sq_flush(std::uint32_t addr) = 0;
++
++    // Main RAM for the inline path: base pointer and size - 1 (a power of two). Null disables it.
++    std::uint8_t* fast_ram = nullptr;
++    std::uint32_t fast_ram_mask = 0;
++    // Writes take the inline path too. Only for an implementation with nothing to note per write.
++    bool fast_writes = false;
++
++protected:
++    virtual std::uint8_t do_read8(std::uint32_t addr) = 0;
++    virtual std::uint16_t do_read16(std::uint32_t addr) = 0;
++    virtual std::uint32_t do_read32(std::uint32_t addr) = 0;
++    virtual std::uint64_t do_read64(std::uint32_t addr) = 0;
++    virtual void do_write8(std::uint32_t addr, std::uint8_t v) = 0;
++    virtual void do_write16(std::uint32_t addr, std::uint16_t v) = 0;
++    virtual void do_write32(std::uint32_t addr, std::uint32_t v) = 0;
++    virtual void do_write64(std::uint32_t addr, std::uint64_t v) = 0;
++
++private:
++    // Area 3 in P0-P3 (P4 at 0xE0000000 and up is the store queues and on-chip registers, whose
++    // low bits can look like area 3), and not straddling the end of RAM.
++    std::uint8_t* fast_ptr(std::uint32_t a, unsigned size) const noexcept {
++        if (!fast_ram || (a & 0x1C000000u) != 0x0C000000u || a >= 0xE0000000u)
++            return nullptr;
++        const std::uint32_t off = a & fast_ram_mask;
++        if (off > fast_ram_mask + 1u - size)
++            return nullptr;
++        return fast_ram + off;
++    }
++    template <typename T>
++    T fast_load(std::uint32_t a, T (Memory::*slow)(std::uint32_t)) {
++        if (std::uint8_t* p = fast_ptr(a, sizeof(T))) {
++            T v;
++            std::memcpy(&v, p, sizeof(T));
++            return v;
++        }
++        return (this->*slow)(a);
++    }
++    template <typename T>
++    void fast_store(std::uint32_t a, T v, void (Memory::*slow)(std::uint32_t, T)) {
++        if (std::uint8_t* p = fast_writes ? fast_ptr(a, sizeof(T)) : nullptr)
++            std::memcpy(p, &v, sizeof(T));
++        else
++            (this->*slow)(a, v);
++    }
+ };
+ 
+ // 16 MB of main RAM at every alias of area 3 (0x0C000000 physical), nothing else. Accesses outside
+@@ -39,30 +99,30 @@ public:
+ 
+     std::uint8_t* ram() noexcept { return ram_.get(); }
+ 
+-    std::uint8_t read8(std::uint32_t a) override { return ram_[idx(a)]; }
+-    std::uint16_t read16(std::uint32_t a) override {
++    std::uint8_t do_read8(std::uint32_t a) override { return ram_[idx(a)]; }
++    std::uint16_t do_read16(std::uint32_t a) override {
+         std::uint16_t v;
+         std::memcpy(&v, ram_.get() + idx(a), 2);
+         return v;
+     }
+-    std::uint32_t read32(std::uint32_t a) override {
++    std::uint32_t do_read32(std::uint32_t a) override {
+         std::uint32_t v;
+         std::memcpy(&v, ram_.get() + idx(a), 4);
+         return v;
+     }
+-    std::uint64_t read64(std::uint32_t a) override {
++    std::uint64_t do_read64(std::uint32_t a) override {
+         std::uint64_t v;
+         std::memcpy(&v, ram_.get() + idx(a), 8);
+         return v;
+     }
+-    void write8(std::uint32_t a, std::uint8_t v) override { ram_[idx(a)] = v; }
+-    void write16(std::uint32_t a, std::uint16_t v) override {
++    void do_write8(std::uint32_t a, std::uint8_t v) override { ram_[idx(a)] = v; }
++    void do_write16(std::uint32_t a, std::uint16_t v) override {
+         std::memcpy(ram_.get() + idx(a), &v, 2);
+     }
+-    void write32(std::uint32_t a, std::uint32_t v) override {
++    void do_write32(std::uint32_t a, std::uint32_t v) override {
+         std::memcpy(ram_.get() + idx(a), &v, 4);
+     }
+-    void write64(std::uint32_t a, std::uint64_t v) override {
++    void do_write64(std::uint32_t a, std::uint64_t v) override {
+         std::memcpy(ram_.get() + idx(a), &v, 8);
+     }
+     void sq_write32(std::uint32_t a, std::uint32_t v) override { sq_[(a >> 2) & 15] = v; }
+diff --git a/runtime/src/mem/dc_memory.cpp b/runtime/src/mem/dc_memory.cpp
+index 382f4e4..9e9b434 100644
+--- a/runtime/src/mem/dc_memory.cpp
++++ b/runtime/src/mem/dc_memory.cpp
+@@ -116,7 +116,12 @@ DcMemory::DcMemory()
+       aram_(new std::uint8_t[kAramSize]()),
+       bios_(new std::uint8_t[kBiosSize]()),
+       flash_(new std::uint8_t[kFlashSize]()),
+-      ocram_(new std::uint8_t[kOcramSize]()) {}
++      ocram_(new std::uint8_t[kOcramSize]()) {
++    // Inline RAM reads for emitted code (memory.h). Writes stay on the full path until the
++    // launcher turns fast_writes on for a run that hashes, watches and journals nothing.
++    fast_ram = ram_.get();
++    fast_ram_mask = kRamSize - 1;
++}
+ 
+ void DcMemory::map_mmio(std::uint32_t lo, std::uint32_t hi, MmioHandler* h) {
+     phys_mmio_.push_back({lo, hi, h});
+@@ -287,13 +292,13 @@ void DcMemory::redo_journal() {
+     }
+ }
+ 
+-std::uint8_t DcMemory::read8(std::uint32_t a) {
++std::uint8_t DcMemory::do_read8(std::uint32_t a) {
+     return load<std::uint8_t>(a);
+ }
+-std::uint16_t DcMemory::read16(std::uint32_t a) {
++std::uint16_t DcMemory::do_read16(std::uint32_t a) {
+     return load<std::uint16_t>(a);
+ }
+-std::uint32_t DcMemory::read32(std::uint32_t a) {
++std::uint32_t DcMemory::do_read32(std::uint32_t a) {
+     if ((a & 0xFFFFFFC0u) == 0xFF000000u) {  // CCN: MMU and cache control, exception registers
+         switch (a & 0x3Cu) {
+             case 0x20:
+@@ -312,7 +317,7 @@ std::uint32_t DcMemory::read32(std::uint32_t a) {
+     }
+     return load<std::uint32_t>(a);
+ }
+-std::uint64_t DcMemory::read64(std::uint32_t a) {
++std::uint64_t DcMemory::do_read64(std::uint32_t a) {
+     const Target t = resolve(a, 8, false);
+     if (t.kind == Target::kBytes) {
+         std::uint64_t v;
+@@ -324,13 +329,13 @@ std::uint64_t DcMemory::read64(std::uint32_t a) {
+                (static_cast<std::uint64_t>(t.mmio->read(t.mmio_addr + 4, 4)) << 32);
+     return 0;
+ }
+-void DcMemory::write8(std::uint32_t a, std::uint8_t v) {
++void DcMemory::do_write8(std::uint32_t a, std::uint8_t v) {
+     store<std::uint8_t>(a, v);
+ }
+-void DcMemory::write16(std::uint32_t a, std::uint16_t v) {
++void DcMemory::do_write16(std::uint32_t a, std::uint16_t v) {
+     store<std::uint16_t>(a, v);
+ }
+-void DcMemory::write32(std::uint32_t a, std::uint32_t v) {
++void DcMemory::do_write32(std::uint32_t a, std::uint32_t v) {
+     if ((a & 0xFFFFFFC0u) == 0xFF000000u) {
+         switch (a & 0x3Cu) {
+             case 0x20:
+@@ -360,7 +365,7 @@ void DcMemory::write32(std::uint32_t a, std::uint32_t v) {
+     }
+     store<std::uint32_t>(a, v);
+ }
+-void DcMemory::write64(std::uint32_t a, std::uint64_t v) {
++void DcMemory::do_write64(std::uint32_t a, std::uint64_t v) {
+     const Target t = resolve(a, 8, true);
+     if (t.kind == Target::kBytes) {
+         const std::uint32_t lo = static_cast<std::uint32_t>(v);
+diff --git a/runtime/src/sh4/abi_bare.cpp b/runtime/src/sh4/abi_bare.cpp
+index 7d292b7..82f7364 100644
+--- a/runtime/src/sh4/abi_bare.cpp
++++ b/runtime/src/sh4/abi_bare.cpp
+@@ -2,6 +2,7 @@
+ // failures for anything that needs the real runtime (exceptions, interrupts, untranslated code).
+ #include <algorithm>
+ #include <cstdio>
++#include <cstdlib>
+ #include <stdexcept>
+ #include <string>
+ #include <utility>
+@@ -381,6 +382,14 @@ void trace_return(Ctx& c, ::dream::Memory&, std::uint32_t rts_pc) {
+     }();
+     if (!out)
+         return;
++    // DREAM_TRACE_FROM_CYCLES=n: start writing once the guest clock reaches n, so a divergence
++    // seconds into a run can be traced without gigabytes of the boot that precedes it.
++    static const std::uint64_t from = [] {
++        const char* v = std::getenv("DREAM_TRACE_FROM_CYCLES");
++        return v ? std::strtoull(v, nullptr, 0) : 0ull;
++    }();
++    if (c.cycles < from)
++        return;
+     std::fprintf(out, "%08x", rts_pc);
+     for (int i = 0; i < 16; ++i) std::fprintf(out, " %08x", c.r[i]);
+     std::fprintf(out, " %08x %08x\n", c.pr, read_sr(c));
+diff --git a/translator/src/emit/emit.cpp b/translator/src/emit/emit.cpp
+index 2ebdd71..531f2c0 100644
+--- a/translator/src/emit/emit.cpp
++++ b/translator/src/emit/emit.cpp
+@@ -247,9 +247,13 @@ public:
+         out << "    [[maybe_unused]] const std::uint32_t entry_pr = c.pr;\n";
+         // Poll points record the exact guest pc first: an interrupt handler that switches tasks
+         // returns through RTE to SPC, and run_guest re-enters this function there.
++        // Local patch (2026-12-09): on a resume the guest is at resume_pc, not at the entry. An
++        // interrupt delivered here that switches tasks saves SPC, and the task is later re-entered
++        // there; recording the entry restarted the whole function with the registers of its
++        // resume point (Cannon Spike: deadlock after difficulty select, freeze in 0x0C0525BA).
+         if (opt_.irq_checks)
+-            out << "    if (c.cycles >= c.next_event) { c.pc = " << hexu(spec_.entry)
+-                << "; deliver_irq(c, m); }\n";
++            out << "    if (c.cycles >= c.next_event) { c.pc = resume_pc ? resume_pc : "
++                << hexu(spec_.entry) << "; deliver_irq(c, m); }\n";
+         out << "    if (resume_pc) {\n        switch (resume_pc) {\n";
+         for (std::uint32_t b : blocks_)
+             out << "            case " << hexu(b) << ": goto " << label(b) << ";\n";
+diff --git a/runtime/include/dream/runtime/host_perf.h b/runtime/include/dream/runtime/host_perf.h
+new file mode 100644
+index 0000000..7b047cc
+--- /dev/null
++++ b/runtime/include/dream/runtime/host_perf.h
+@@ -0,0 +1,24 @@
++// Host scheduling hints for a real-time run (see host_perf.cpp). Local patch, 2026-12-08.
++#pragma once
++
++#include <filesystem>
++#include <string>
++
++namespace dream {
++
++// Asks the OS to run this process at full speed: no power throttling, and on a hybrid CPU only the
++// fastest cores. Returns how many logical processors the process was steered to, or 0 when
++// nothing was restricted (not Windows, not a hybrid CPU, or the call failed).
++unsigned request_host_performance();
++
++// Local patch, 2026-12-10: support for starting a game by double-clicking its .exe.
++// The full path of the running executable (empty if it cannot be found).
++std::filesystem::path executable_path();
++// When this process is the only one attached to its console, which is the case when Explorer
++// started it, detaches from the console so the window does not stay open behind the game.
++// Returns true if it detached. A run from a terminal keeps its console.
++bool detach_own_console();
++// A message box on Windows; stderr elsewhere.
++void show_error(const std::string& title, const std::string& text);
++
++}  // namespace dream
+diff --git a/runtime/src/host_perf.cpp b/runtime/src/host_perf.cpp
+new file mode 100644
+index 0000000..5c64eb9
+--- /dev/null
++++ b/runtime/src/host_perf.cpp
+@@ -0,0 +1,107 @@
++// Host scheduling hints for a real-time run (local patch, 2026-12-08).
++//
++// On a hybrid CPU (Intel 12th gen and later: performance and efficiency cores) Windows may run the
++// launcher on an efficiency core, where the recompiled guest runs at roughly half speed. With a
++// window and sound that is below real time, and the sound device runs dry: crackle. Measured on an
++// i7-14700F: 1.4x real time headless on E-cores, 2.2-3.4x on P-cores, and drawing costs ~0.4x.
++//
++// So: opt out of power throttling (EcoQoS), and when the CPU reports more than one efficiency
++// class, prefer the fastest cores for every thread of the process. Both are hints the scheduler
++// honours; neither is needed for correctness, so failures are ignored.
++#include "dream/runtime/host_perf.h"
++
++#include <cstdio>
++
++#ifdef _WIN32
++#ifndef _WIN32_WINNT
++#define _WIN32_WINNT 0x0A00
++#endif
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++
++#include <vector>
++#endif
++
++namespace dream {
++
++unsigned request_host_performance() {
++#ifdef _WIN32
++    PROCESS_POWER_THROTTLING_STATE state{};
++    state.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
++    state.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
++    state.StateMask = 0;  // controlled, and off: never throttle execution speed
++    SetProcessInformation(GetCurrentProcess(), ProcessPowerThrottling, &state, sizeof state);
++
++    ULONG bytes = 0;
++    GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
++    if (bytes == 0)
++        return 0;
++    std::vector<unsigned char> buf(bytes);
++    auto* info = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buf.data());
++    if (!GetSystemCpuSetInformation(info, bytes, &bytes, GetCurrentProcess(), 0))
++        return 0;
++    BYTE lowest = 0xFF, highest = 0;
++    for (ULONG off = 0; off < bytes;) {
++        auto* e = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
++        if (e->Type == CpuSetInformation) {
++            lowest = e->CpuSet.EfficiencyClass < lowest ? e->CpuSet.EfficiencyClass : lowest;
++            highest = e->CpuSet.EfficiencyClass > highest ? e->CpuSet.EfficiencyClass : highest;
++        }
++        off += e->Size;
++    }
++    if (highest == lowest)
++        return 0;  // not a hybrid CPU: nothing to prefer
++    std::vector<ULONG> fast;
++    for (ULONG off = 0; off < bytes;) {
++        auto* e = reinterpret_cast<SYSTEM_CPU_SET_INFORMATION*>(buf.data() + off);
++        if (e->Type == CpuSetInformation && e->CpuSet.EfficiencyClass == highest)
++            fast.push_back(e->CpuSet.Id);
++        off += e->Size;
++    }
++    if (fast.empty() ||
++        !SetProcessDefaultCpuSets(GetCurrentProcess(), fast.data(), static_cast<ULONG>(fast.size())))
++        return 0;
++    return static_cast<unsigned>(fast.size());
++#else
++    return 0;
++#endif
++}
++
++std::filesystem::path executable_path() {
++#ifdef _WIN32
++    std::vector<wchar_t> buf(32768);
++    const DWORD n = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
++    if (n == 0 || n >= buf.size())
++        return {};
++    return std::filesystem::path(std::wstring(buf.data(), n));
++#else
++    std::error_code ec;
++    return std::filesystem::read_symlink("/proc/self/exe", ec);
++#endif
++}
++
++bool detach_own_console() {
++#ifdef _WIN32
++    DWORD ids[2];
++    if (GetConsoleProcessList(ids, 2) != 1)
++        return false;
++    return FreeConsole() != 0;
++#else
++    return false;
++#endif
++}
++
++void show_error(const std::string& title, const std::string& text) {
++#ifdef _WIN32
++    MessageBoxA(nullptr, text.c_str(), title.c_str(), MB_OK | MB_ICONERROR);
++#else
++    std::fprintf(stderr, "%s: %s\n", title.c_str(), text.c_str());
++#endif
++}
++
++}  // namespace dream
+diff --git a/games/cannonspike/CMakeLists.txt b/games/cannonspike/CMakeLists.txt
+new file mode 100644
+index 0000000..c1f64bf
+--- /dev/null
++++ b/games/cannonspike/CMakeLists.txt
+@@ -0,0 +1,3 @@
++# Cannon Spike. Everything is in cmake/DreamAddGame.cmake; this file exists so that adding a game is
++# adding a directory. Add BOOT_TEST once the title boots far enough to be worth asserting on.
++dream_add_game(cannonspike TITLE "Cannon Spike")
+diff --git a/games/cannonspike/cannonspike.toml b/games/cannonspike/cannonspike.toml
+new file mode 100644
+index 0000000..5e1a32c
+--- /dev/null
++++ b/games/cannonspike/cannonspike.toml
+@@ -0,0 +1,58 @@
++# Cannon Spike, T1215N
++# Written by `dcdisc new-game`. Everything here is read off the disc or is the standard Katana
++# layout; nothing from the disc itself is ever committed.
++
++[game]
++id = "cannonspike"
++title = "Cannon Spike"
++region = "USA"
++product = "T1215N"
++
++[disc]
++image = ""
++
++[binary]
++path = "extracted/fs/1ST_READ.BIN"
++load_address = 0x8C010000    # where the console's BIOS loads the file
++link_address = 0x0C010000    # the same RAM through a different address; what the code assumes
++entry = 0x8C010000           # the first instruction
++
++# Regions the program copies and runs elsewhere (from --suggest-config, first headless run).
++# 0x8C000000 + 0x100/0x400/0x600 are the SH-4 exception/interrupt vectors (VBR = 0x8C000000).
++[[relocations]]  # RAM 0x8c000000 reproduces image 0x0c081274 for 52 bytes
++source = 0x0C081274
++size = 0x34
++dest = 0x8C000000
++
++[[relocations]]  # RAM 0x8c000100 reproduces image 0x0c0811e0 for 52 bytes
++source = 0x0C0811E0
++size = 0x34
++dest = 0x8C000100
++
++[[relocations]]  # RAM 0x8c000400 reproduces image 0x0c0811e0 for 52 bytes
++source = 0x0C0811E0
++size = 0x34
++dest = 0x8C000400
++
++[[relocations]]  # RAM 0x8c000600 reproduces image 0x0c081218 for 88 bytes
++source = 0x0C081218
++size = 0x58
++dest = 0x8C000600
++
++# NOT a relocation: --suggest-config also proposes 0x0C099184 -> 0x8C00F24C / 0x8C00F170.
++# That source is a table of 32-bit ints (0,1,2,3,0xFF,4,6...) copied into a stack buffer,
++# not code, so it is deliberately left out. Ignore it if it is suggested again.
++
++# Addresses discovery does not reach. Run the launcher with --suggest-config FILE and it
++# writes them for you.
++[functions]
++extra = [
++  0x0C0513D4,  # reached at runtime (first post-title run); pulled in 0x0C051400, 0x0C05147E
++  0x0C0526E6,  # hot (~2,400 calls / 30 s): function after rts at 0x0C0526E2, pref + fschg, likely TA vertex submit
++  0x0C0530BA,  # same family as 0x0C0526E6 (pref/rts epilogue, then mov #127,r2); a byte-pattern scan
++  0x0C05382C,  #   finds exactly these 4 in the image. All hot (thousands of calls per minute).
++  0x0C05425C,
++  # Deliberately NOT seeded: 0x0C072E0A, 0x0C072E14 (reached once each). They are switch-case
++  # bodies of a jump table the translator does not recognise; seeding them splits the parent
++  # function and drops recognised switch tables from 48 to 41. Leave them to the interpreter.
++]

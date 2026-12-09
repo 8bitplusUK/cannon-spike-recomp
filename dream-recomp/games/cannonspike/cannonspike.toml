@@ -1,0 +1,60 @@
+# Cannon Spike, T1215N
+# Written by `dcdisc new-game`. Everything here is read off the disc or is the standard Katana
+# layout; nothing from the disc itself is ever committed.
+
+[game]
+id = "cannonspike"
+title = "Cannon Spike"
+region = "USA"
+product = "T1215N"
+
+[disc]
+# The installer (install.cmd at the top of this repository) fills this in with the path to your
+# own copy of the disc. Nothing from the disc is ever committed.
+image = ""
+
+[binary]
+path = "extracted/fs/1ST_READ.BIN"
+load_address = 0x8C010000    # where the console's BIOS loads the file
+link_address = 0x0C010000    # the same RAM through a different address; what the code assumes
+entry = 0x8C010000           # the first instruction
+
+# Regions the program copies and runs elsewhere (from --suggest-config, first headless run).
+# 0x8C000000 + 0x100/0x400/0x600 are the SH-4 exception/interrupt vectors (VBR = 0x8C000000).
+[[relocations]]  # RAM 0x8c000000 reproduces image 0x0c081274 for 52 bytes
+source = 0x0C081274
+size = 0x34
+dest = 0x8C000000
+
+[[relocations]]  # RAM 0x8c000100 reproduces image 0x0c0811e0 for 52 bytes
+source = 0x0C0811E0
+size = 0x34
+dest = 0x8C000100
+
+[[relocations]]  # RAM 0x8c000400 reproduces image 0x0c0811e0 for 52 bytes
+source = 0x0C0811E0
+size = 0x34
+dest = 0x8C000400
+
+[[relocations]]  # RAM 0x8c000600 reproduces image 0x0c081218 for 88 bytes
+source = 0x0C081218
+size = 0x58
+dest = 0x8C000600
+
+# NOT a relocation: --suggest-config also proposes 0x0C099184 -> 0x8C00F24C / 0x8C00F170.
+# That source is a table of 32-bit ints (0,1,2,3,0xFF,4,6...) copied into a stack buffer,
+# not code, so it is deliberately left out. Ignore it if it is suggested again.
+
+# Addresses discovery does not reach. Run the launcher with --suggest-config FILE and it
+# writes them for you.
+[functions]
+extra = [
+  0x0C0513D4,  # reached at runtime (first post-title run); pulled in 0x0C051400, 0x0C05147E
+  0x0C0526E6,  # hot (~2,400 calls / 30 s): function after rts at 0x0C0526E2, pref + fschg, likely TA vertex submit
+  0x0C0530BA,  # same family as 0x0C0526E6 (pref/rts epilogue, then mov #127,r2); a byte-pattern scan
+  0x0C05382C,  #   finds exactly these 4 in the image. All hot (thousands of calls per minute).
+  0x0C05425C,
+  # Deliberately NOT seeded: 0x0C072E0A, 0x0C072E14 (reached once each). They are switch-case
+  # bodies of a jump table the translator does not recognise; seeding them splits the parent
+  # function and drops recognised switch tables from 48 to 41. Leave them to the interpreter.
+]

@@ -1,0 +1,22 @@
+# Nothing from the disc, and nothing the installer makes, is ever committed.
+# (dream-recomp/.gitignore also ignores games/*/extracted/, *.gdi, *.bin and the rest.)
+dream-recomp/build*/
+dream-recomp/games/*/extracted/
+dream-recomp/games/*/cache/
+dream-recomp/games/*/suggested.toml
+saves/
+*.gdi
+*.raw
+*.bin
+!dream-recomp/tests/**/*.bin
+*.iso
+*.chd
+*.cdi
+*.vmu
+1ST_READ*
+IP.BIN
+*.input
+# What the installer makes.
+/Cannon Spike/
+install-logs/
+__pycache__/
