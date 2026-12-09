@@ -13,7 +13,7 @@ machine. Nothing from the disc leaves your computer or goes into this repository
 
 ## Status
 
-Playable. Long play tests (up to 13 minutes) reached Mission 6 with Cammy and part of a run
+Playable. Long play tests (up to 30 minutes) reached Mission 6 with Cammy and part of a run
 with Simone, with no crashes. Each character plays the stages and bosses in a different order,
 so other characters' runs may still find bugs.
 
