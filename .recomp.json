@@ -1,0 +1,35 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Cannon Spike",
+  "wikidata": "Q2936436",
+  "system": "Dreamcast",
+  "type": "recomp",
+  "project": "Cannon Spike Recomp",
+  "status": "released",
+  "targets": [
+    "Windows"
+  ],
+  "original": {
+    "region": "USA",
+    "serial": "T1215N"
+  },
+  "toolchain": "dream-recomp",
+  "approach": "Static recompilation of the game's SH-4 code to C++, on a runtime that emulates the Dreamcast's graphics (on Vulkan) and sound hardware.",
+  "maintainers": [
+    {
+      "name": "8bitplus",
+      "link": "https://github.com/8bitplusUK"
+    }
+  ],
+  "links": [
+    {
+      "label": "Releases",
+      "url": "https://github.com/8bitplusUK/cannon-spike-recomp/releases"
+    },
+    {
+      "label": "Website",
+      "url": "https://www.8bitplus.co.uk"
+    }
+  ],
+  "notes": "Builds on your PC from your own USA disc image (.gdi). Play tests of up to 30 minutes reached Mission 6 with no crashes; other characters' runs may still find bugs."
+}
